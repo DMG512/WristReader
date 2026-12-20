@@ -55,6 +55,10 @@ APK после успешной сборки будет находиться в 
 
 Workflow .github/workflows/android.yml автоматически собирает debug APK после push в основную или feature-ветку и после pull request в main. Успешная сборка публикует артефакт wristreader-debug-apk на 14 дней во вкладке Actions соответствующего запуска workflow.
 
+## Публикация релиза
+
+После слияния в `main` workflow `.github/workflows/release.yml` собирает устанавливаемый debug APK, создаёт тег `v1.0.0` и публикует GitHub Release с APK и SHA-256 контрольной суммой. Подробности находятся в `RELEASE_NOTES.md`.
+
 ## Установка на часы через ADB
 
 Включи Developer options и Wireless debugging на часах, подключи ADB и выполни:
