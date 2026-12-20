@@ -24,10 +24,10 @@
 - Kotlin 2.5.0 и Compose Compiler Gradle Plugin 2.5.0.
 - Android Gradle Plugin 9.4.1, Gradle 9.6.0, JDK 17.
 - Android SDK: compileSdk 37, targetSdk 36, minSdk 30.
-- Compose BOM 2026.12.00, Wear Compose Material 3 1.7.2.
+- Compose BOM 2026.09.00, Wear Compose Material 3 1.7.2.
 - Android PdfRenderer для PDF; ZipInputStream и XmlPullParser для извлечения текста DOCX.
 
-Версии Gradle и зависимостей зафиксированы, чтобы сборка была воспроизводимой. SHA-256 дистрибутива Gradle задаётся в gradle-wrapper.properties; облегчённый bootstrap-класс проверяет его до распаковки.
+Версии Gradle и зависимостей зафиксированы, чтобы сборка была воспроизводимой. SHA-256 дистрибутива Gradle задаётся в gradle/wrapper/gradle-wrapper.properties; небольшой bootstrap-класс скачивает Gradle 9.6.0 и проверяет его контрольную сумму перед запуском. Для bootstrap нужен JDK 17.
 
 ## Сборка
 
@@ -53,7 +53,7 @@ APK после успешной сборки будет находиться в 
 
 ## GitHub Actions
 
-Workflow .github/workflows/android.yml автоматически собирает debug APK после push или pull request в main. Успешная сборка публикует артефакт wristreader-debug-apk на 14 дней во вкладке Actions соответствующего запуска workflow.
+Workflow .github/workflows/android.yml автоматически собирает debug APK после push в основную или feature-ветку и после pull request в main. Успешная сборка публикует артефакт wristreader-debug-apk на 14 дней во вкладке Actions соответствующего запуска workflow.
 
 ## Установка на часы через ADB
 
