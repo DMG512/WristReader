@@ -1,4 +1,5 @@
 .gradle/
+.gradle-bootstrap/
 .idea/
 /build/
 /app/build/
