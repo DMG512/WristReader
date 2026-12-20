@@ -23,7 +23,7 @@
 
 - Kotlin 2.5.0 и Compose Compiler Gradle Plugin 2.5.0.
 - Android Gradle Plugin 9.4.1, Gradle 9.6.0, JDK 17.
-- Android SDK: compileSdk 36, targetSdk 36, minSdk 30.
+- Android SDK: compileSdk 37.2, targetSdk 36, minSdk 30.
 - Compose BOM 2026.09.00, Wear Compose Material 3 1.7.2.
 - Android PdfRenderer для PDF; ZipInputStream и XmlPullParser для извлечения текста DOCX.
 
@@ -31,7 +31,7 @@
 
 ## Сборка
 
-Требуется Android Studio с поддержкой Android Gradle Plugin 9.4.x, JDK 17 и установленной Android SDK Platform 36. При первой сборке Gradle и зависимости загружаются из официальных репозиториев.
+Требуется Android Studio с поддержкой Android Gradle Plugin 9.4.x, JDK 17 и установленной Android SDK Platform 37.2. При первой сборке Gradle и зависимости загружаются из официальных репозиториев.
 
 1. Открой папку проекта WristReader в Android Studio.
 2. Дождись Gradle Sync.
