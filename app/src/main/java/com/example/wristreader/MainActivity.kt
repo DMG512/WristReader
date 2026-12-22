@@ -1,5 +1,7 @@
 package com.example.wristreader
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.database.Cursor
@@ -7,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
@@ -15,7 +18,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -56,22 +59,64 @@ import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.Button
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.Text
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.xmlpull.v1.XmlPullParser
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
 import java.io.IOException
-import java.util.zip.ZipInputStream
+import java.io.InputStream
 import kotlin.math.roundToInt
 
+private data class IncomingDocumentRequest(
+    val id: Long,
+    val uriString: String
+)
+
 class MainActivity : ComponentActivity() {
+    private var incomingRequest by mutableStateOf<IncomingDocumentRequest?>(null)
+    private var nextRequestId = 1L
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            handleExternalIntent(intent)
+        }
         setContent {
             MaterialTheme {
-                WristReaderApp()
+                WristReaderApp(incomingRequest = incomingRequest)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleExternalIntent(intent)
+    }
+
+    private fun handleExternalIntent(intent: Intent?) {
+        val uri = extractExternalUri(intent) ?: return
+        incomingRequest = IncomingDocumentRequest(
+            id = nextRequestId++,
+            uriString = uri.toString()
+        )
+    }
+
+    private fun extractExternalUri(intent: Intent?): Uri? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+            }
+            else -> null
         }
     }
 }
@@ -79,10 +124,35 @@ class MainActivity : ComponentActivity() {
 private const val PREFS_NAME = "wrist_reader_prefs"
 private const val PREF_LAST_URI = "last_uri"
 private const val PREF_LAST_NAME = "last_name"
-private const val MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+private class OpenAnyDocumentContract : ActivityResultContract<Unit, Uri?>() {
+    override fun createIntent(context: Context, input: Unit): Intent {
+        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+    }
+
+    override fun parseResult(resultCode: Int, intent: Intent?): Uri? {
+        return if (resultCode == Activity.RESULT_OK) intent?.data else null
+    }
+}
+
+private class GetAnyDocumentContract : ActivityResultContract<Unit, Uri?>() {
+    override fun createIntent(context: Context, input: Unit): Intent {
+        return Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+    }
+
+    override fun parseResult(resultCode: Int, intent: Intent?): Uri? {
+        return if (resultCode == Activity.RESULT_OK) intent?.data else null
+    }
+}
 
 @Composable
-private fun WristReaderApp() {
+private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
     val context = LocalContext.current
     val preferences = remember(context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -93,35 +163,63 @@ private fun WristReaderApp() {
     var homeError by rememberSaveable { mutableStateOf<String?>(null) }
     var recentUri by rememberSaveable { mutableStateOf(preferences.getString(PREF_LAST_URI, null)) }
     var recentName by rememberSaveable { mutableStateOf(preferences.getString(PREF_LAST_NAME, null)) }
+    var handledRequestId by rememberSaveable { mutableStateOf(0L) }
 
-    val picker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (_: SecurityException) {
-                // Some document providers do not offer persistable URI access.
-            }
+    val onDocumentSelected: (Uri) -> Unit = { uri ->
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {
+            // Some document providers do not offer persistable URI access.
+        } catch (_: UnsupportedOperationException) {
+            // Some providers throw UnsupportedOperationException for transient URIs.
+        } catch (_: IllegalArgumentException) {
+            // Ignore providers that do not support persistable read flags.
+        }
 
-            val name = queryDisplayName(context, uri) ?: "Документ"
-            preferences.edit()
-                .putString(PREF_LAST_URI, uri.toString())
-                .putString(PREF_LAST_NAME, name)
-                .apply()
-            recentUri = uri.toString()
-            recentName = name
-            activeUri = uri.toString()
-            activeName = name
-            homeError = null
+        val name = queryDisplayName(context, uri) ?: "Документ"
+        preferences.edit()
+            .putString(PREF_LAST_URI, uri.toString())
+            .putString(PREF_LAST_NAME, name)
+            .apply()
+        recentUri = uri.toString()
+        recentName = name
+        activeUri = uri.toString()
+        activeName = name
+        homeError = null
+    }
+
+    LaunchedEffect(incomingRequest?.id) {
+        if (incomingRequest != null && incomingRequest.id != handledRequestId) {
+            handledRequestId = incomingRequest.id
+            onDocumentSelected(Uri.parse(incomingRequest.uriString))
         }
     }
 
+    val picker = rememberLauncherForActivityResult(
+        contract = OpenAnyDocumentContract()
+    ) { uri: Uri? ->
+        if (uri != null) onDocumentSelected(uri)
+    }
+
+    val fallbackPicker = rememberLauncherForActivityResult(
+        contract = GetAnyDocumentContract()
+    ) { uri: Uri? ->
+        if (uri != null) onDocumentSelected(uri)
+    }
+
     val openPicker = {
-        picker.launch(arrayOf("application/pdf", MIME_DOCX))
+        try {
+            picker.launch(Unit)
+        } catch (_: ActivityNotFoundException) {
+            try {
+                fallbackPicker.launch(Unit)
+            } catch (_: ActivityNotFoundException) {
+                homeError = "На часах не найден файловый менеджер"
+            }
+        }
     }
 
     BackHandler(enabled = activeUri != null) {
@@ -235,6 +333,10 @@ private fun ReaderScreen(
             loadedDocument = withContext(Dispatchers.IO) {
                 DocumentLoader.load(context, Uri.parse(uriString), documentName)
             }
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (_: OutOfMemoryError) {
+            loadError = "Документ слишком большой для памяти часов"
         } catch (exception: Exception) {
             loadError = exception.message ?: "Не удалось открыть документ"
         } finally {
@@ -413,19 +515,29 @@ private fun DocxReaderContent(paragraphs: List<String>, modifier: Modifier = Mod
             Button(
                 onClick = { fontSize = (fontSize - 1f).coerceAtLeast(11f) },
                 enabled = fontSize > 11f,
+                contentPadding = PaddingValues(0.dp),
                 modifier = Modifier.size(42.dp)
-            ) { Text("A−", fontSize = 12.sp) }
+            ) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("A−", fontSize = 12.sp)
+                }
+            }
             Text("Размер ${fontSize.toInt()}", fontSize = 11.sp)
             Button(
                 onClick = { fontSize = (fontSize + 1f).coerceAtMost(21f) },
                 enabled = fontSize < 21f,
+                contentPadding = PaddingValues(0.dp),
                 modifier = Modifier.size(42.dp)
-            ) { Text("A+", fontSize = 12.sp) }
+            ) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("A+", fontSize = 12.sp)
+                }
+            }
         }
 
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             itemsIndexed(paragraphs) { _, paragraph ->
@@ -441,18 +553,68 @@ private fun DocxReaderContent(paragraphs: List<String>, modifier: Modifier = Mod
 }
 
 private object DocumentLoader {
-    fun load(context: Context, uri: Uri, displayName: String): LoadedDocument {
-        val mimeType = context.contentResolver.getType(uri).orEmpty()
-        val isPdf = mimeType.equals("application/pdf", ignoreCase = true) ||
-            displayName.endsWith(".pdf", ignoreCase = true)
-        val isDocx = mimeType.equals(MIME_DOCX, ignoreCase = true) ||
-            displayName.endsWith(".docx", ignoreCase = true)
+    private const val HEADER_SNIFF_BYTES = 1024
 
-        return when {
-            isPdf -> LoadedDocument.Pdf(PdfDocumentReader.pageCount(context, uri))
-            isDocx -> LoadedDocument.Docx(DocxTextReader.read(context, uri))
-            else -> throw IOException("Формат не поддерживается. Выберите PDF или DOCX.")
+    fun load(context: Context, uri: Uri, displayName: String): LoadedDocument {
+        val mimeType = try {
+            context.contentResolver.getType(uri)
+        } catch (_: SecurityException) {
+            null
         }
+        val isPdfHint = DocumentFormatDetector.isPdfHint(mimeType, displayName, uri.path)
+        val isDocxHint = DocumentFormatDetector.isDocxHint(mimeType, displayName, uri.path)
+
+        return openReadableStream(context, uri).use { stream ->
+            val header = readHeader(stream)
+            when (DocumentFormatDetector.detectByMagicBytes(header)) {
+                DocumentKind.EMPTY -> throw IOException("Файл пустой")
+                DocumentKind.PDF -> LoadedDocument.Pdf(PdfDocumentReader.pageCount(context, uri))
+                DocumentKind.LEGACY_DOC_OR_ENCRYPTED -> throw DocxFormatException(
+                    "Старый формат .doc или защищённый паролем .docx не поддерживается"
+                )
+                DocumentKind.RTF -> throw DocxFormatException(
+                    "Формат RTF не поддерживается. Сохраните файл как PDF или DOCX."
+                )
+                DocumentKind.ZIP_ARCHIVE -> LoadedDocument.Docx(
+                    DocxDocumentReader.read(
+                        cacheDir = context.cacheDir,
+                        header = header,
+                        remainingStream = stream,
+                        looksLikeDocx = isDocxHint
+                    )
+                )
+                DocumentKind.UNKNOWN -> when {
+                    isDocxHint -> throw DocxFormatException(
+                        "Файл повреждён или это не настоящий DOCX"
+                    )
+                    isPdfHint -> throw IOException("Файл повреждён или это не настоящий PDF")
+                    else -> throw IOException("Формат не поддерживается. Выберите PDF или DOCX.")
+                }
+            }
+        }
+    }
+
+    private fun readHeader(input: InputStream): ByteArray {
+        val buffer = ByteArray(HEADER_SNIFF_BYTES)
+        var total = 0
+        while (total < buffer.size) {
+            val count = input.read(buffer, total, buffer.size - total)
+            if (count < 0) break
+            total += count
+        }
+        return if (total == buffer.size) buffer else buffer.copyOf(total)
+    }
+
+    fun openReadableStream(context: Context, uri: Uri) = try {
+        context.contentResolver.openInputStream(uri)
+            ?: throw IOException("Не удалось прочитать файл")
+    } catch (error: SecurityException) {
+        throw IOException(
+            "Нет доступа к файлу. Выберите его снова через «Открыть файл».",
+            error
+        )
+    } catch (error: FileNotFoundException) {
+        throw IOException("Файл не найден или был удалён", error)
     }
 }
 
@@ -513,76 +675,56 @@ private object PdfDocumentReader {
     }
 }
 
-private object DocxTextReader {
-    private const val MAX_XML_BYTES = 30 * 1024 * 1024
-
-    fun read(context: Context, uri: Uri): List<String> {
-        val input = context.contentResolver.openInputStream(uri)
-            ?: throw IOException("Не удалось открыть DOCX")
-        val documentXml = input.use { stream ->
-            ZipInputStream(stream).use { zip ->
-                var found: ByteArray? = null
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    if (entry.name == "word/document.xml") {
-                        found = readEntryWithLimit(zip, MAX_XML_BYTES)
-                        break
-                    }
-                    zip.closeEntry()
-                }
-                found ?: throw IOException("В DOCX не найден основной текст")
-            }
+private object DocxDocumentReader {
+    fun read(
+        cacheDir: File,
+        header: ByteArray,
+        remainingStream: InputStream,
+        looksLikeDocx: Boolean
+    ): List<String> {
+        val tempFile = File.createTempFile("docx-", ".tmp", cacheDir)
+        try {
+            copyToFileWithLimit(header, remainingStream, tempFile, DocxParser.MAX_ARCHIVE_BYTES)
+            return DocxParser.readFromFile(
+                file = tempFile,
+                looksLikeDocx = looksLikeDocx,
+                parserFactory = { Xml.newPullParser() }
+            )
+        } finally {
+            tempFile.delete()
         }
-
-        val parser = Xml.newPullParser()
-        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
-        parser.setInput(ByteArrayInputStream(documentXml), "UTF-8")
-
-        val paragraphs = mutableListOf<String>()
-        var paragraph = StringBuilder()
-        var event = parser.eventType
-        while (event != XmlPullParser.END_DOCUMENT) {
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    when (parser.name.substringAfter(':')) {
-                        "p" -> paragraph = StringBuilder()
-                        "t" -> paragraph.append(parser.nextText())
-                        "tab" -> paragraph.append(' ')
-                        "br", "cr" -> paragraph.append('\n')
-                    }
-                }
-                XmlPullParser.END_TAG -> {
-                    if (parser.name.substringAfter(':') == "p") {
-                        val text = paragraph.toString().trim()
-                        if (text.isNotEmpty()) paragraphs += text
-                    }
-                }
-            }
-            event = parser.next()
-        }
-
-        if (paragraphs.isEmpty()) throw IOException("В DOCX не найден текст")
-        return paragraphs
     }
 
-    private fun readEntryWithLimit(zip: ZipInputStream, limit: Int): ByteArray {
-        val output = ByteArrayOutputStream()
-        val buffer = ByteArray(8 * 1024)
-        var total = 0
-        while (true) {
-            val count = zip.read(buffer)
-            if (count < 0) break
-            total += count
-            if (total > limit) throw IOException("DOCX слишком большой для часов")
-            output.write(buffer, 0, count)
+    private fun copyToFileWithLimit(
+        header: ByteArray,
+        remainingStream: InputStream,
+        target: File,
+        limitBytes: Long
+    ) {
+        FileOutputStream(target).use { output ->
+            var total = header.size.toLong()
+            if (total > limitBytes) {
+                throw DocxFormatException("DOCX слишком большой для часов")
+            }
+            output.write(header)
+
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val count = remainingStream.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > limitBytes) {
+                    throw DocxFormatException("DOCX слишком большой для часов")
+                }
+                output.write(buffer, 0, count)
+            }
         }
-        return output.toByteArray()
     }
 }
 
 private fun queryDisplayName(context: Context, uri: Uri): String? {
     var cursor: Cursor? = null
-    return try {
+    val fromProvider = try {
         cursor = context.contentResolver.query(
             uri,
             arrayOf(OpenableColumns.DISPLAY_NAME),
@@ -592,7 +734,7 @@ private fun queryDisplayName(context: Context, uri: Uri): String? {
         )
         if (cursor?.moveToFirst() == true) {
             val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (index >= 0) cursor.getString(index) else null
+            if (index >= 0) cursor.getString(index)?.takeIf { it.isNotBlank() } else null
         } else {
             null
         }
@@ -601,4 +743,10 @@ private fun queryDisplayName(context: Context, uri: Uri): String? {
     } finally {
         cursor?.close()
     }
+    if (!fromProvider.isNullOrBlank()) return fromProvider
+
+    return uri.lastPathSegment
+        ?.substringAfterLast('/')
+        ?.substringAfterLast(':')
+        ?.takeIf { it.isNotBlank() }
 }
