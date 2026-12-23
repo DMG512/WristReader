@@ -19,10 +19,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContract
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,9 +38,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -47,15 +53,23 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.requestFocusOnHierarchyActive
+import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
+import androidx.wear.compose.foundation.rotary.rotaryScrollable
 import androidx.wear.compose.material3.Button
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.Text
@@ -63,10 +77,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 private data class IncomingDocumentRequest(
@@ -125,23 +141,15 @@ private const val PREFS_NAME = "wrist_reader_prefs"
 private const val PREF_LAST_URI = "last_uri"
 private const val PREF_LAST_NAME = "last_name"
 
-private class OpenAnyDocumentContract : ActivityResultContract<Unit, Uri?>() {
+private class AnyFilePickerContract(
+    private val action: String,
+    private val addOpenableCategory: Boolean
+) : ActivityResultContract<Unit, Uri?>() {
     override fun createIntent(context: Context, input: Unit): Intent {
-        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-    }
-
-    override fun parseResult(resultCode: Int, intent: Intent?): Uri? {
-        return if (resultCode == Activity.RESULT_OK) intent?.data else null
-    }
-}
-
-private class GetAnyDocumentContract : ActivityResultContract<Unit, Uri?>() {
-    override fun createIntent(context: Context, input: Unit): Intent {
-        return Intent(Intent.ACTION_GET_CONTENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
+        return Intent(action).apply {
+            if (addOpenableCategory) {
+                addCategory(Intent.CATEGORY_OPENABLE)
+            }
             type = "*/*"
         }
     }
@@ -160,26 +168,31 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
 
     var activeUri by rememberSaveable { mutableStateOf<String?>(null) }
     var activeName by rememberSaveable { mutableStateOf("") }
+    var showLocalBrowser by rememberSaveable { mutableStateOf(false) }
     var homeError by rememberSaveable { mutableStateOf<String?>(null) }
     var recentUri by rememberSaveable { mutableStateOf(preferences.getString(PREF_LAST_URI, null)) }
     var recentName by rememberSaveable { mutableStateOf(preferences.getString(PREF_LAST_NAME, null)) }
     var handledRequestId by rememberSaveable { mutableStateOf(0L) }
 
-    val onDocumentSelected: (Uri) -> Unit = { uri ->
-        try {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        } catch (_: SecurityException) {
-            // Some document providers do not offer persistable URI access.
-        } catch (_: UnsupportedOperationException) {
-            // Some providers throw UnsupportedOperationException for transient URIs.
-        } catch (_: IllegalArgumentException) {
-            // Ignore providers that do not support persistable read flags.
+    val openDocument: (Uri, String?) -> Unit = { uri, explicitName ->
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {
+                // Some document providers do not offer persistable URI access.
+            } catch (_: UnsupportedOperationException) {
+                // Some providers throw UnsupportedOperationException for transient URIs.
+            } catch (_: IllegalArgumentException) {
+                // Ignore providers that do not support persistable read flags.
+            }
         }
 
-        val name = queryDisplayName(context, uri) ?: "Документ"
+        val name = explicitName?.takeIf { it.isNotBlank() }
+            ?: queryDisplayName(context, uri)
+            ?: "Документ"
         preferences.edit()
             .putString(PREF_LAST_URI, uri.toString())
             .putString(PREF_LAST_NAME, name)
@@ -188,66 +201,98 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
         recentName = name
         activeUri = uri.toString()
         activeName = name
+        showLocalBrowser = false
         homeError = null
     }
 
     LaunchedEffect(incomingRequest?.id) {
         if (incomingRequest != null && incomingRequest.id != handledRequestId) {
             handledRequestId = incomingRequest.id
-            onDocumentSelected(Uri.parse(incomingRequest.uriString))
+            openDocument(Uri.parse(incomingRequest.uriString), null)
         }
     }
 
-    val picker = rememberLauncherForActivityResult(
-        contract = OpenAnyDocumentContract()
-    ) { uri: Uri? ->
-        if (uri != null) onDocumentSelected(uri)
-    }
+    // 4-step fallback chain for Wear OS devices with missing/quirky file pickers.
+    val openDocOpenable = rememberLauncherForActivityResult(
+        contract = AnyFilePickerContract(Intent.ACTION_OPEN_DOCUMENT, addOpenableCategory = true)
+    ) { uri -> if (uri != null) openDocument(uri, null) }
 
-    val fallbackPicker = rememberLauncherForActivityResult(
-        contract = GetAnyDocumentContract()
-    ) { uri: Uri? ->
-        if (uri != null) onDocumentSelected(uri)
-    }
+    val openDocPlain = rememberLauncherForActivityResult(
+        contract = AnyFilePickerContract(Intent.ACTION_OPEN_DOCUMENT, addOpenableCategory = false)
+    ) { uri -> if (uri != null) openDocument(uri, null) }
 
-    val openPicker = {
-        try {
-            picker.launch(Unit)
-        } catch (_: ActivityNotFoundException) {
+    val getContentOpenable = rememberLauncherForActivityResult(
+        contract = AnyFilePickerContract(Intent.ACTION_GET_CONTENT, addOpenableCategory = true)
+    ) { uri -> if (uri != null) openDocument(uri, null) }
+
+    val getContentPlain = rememberLauncherForActivityResult(
+        contract = AnyFilePickerContract(Intent.ACTION_GET_CONTENT, addOpenableCategory = false)
+    ) { uri -> if (uri != null) openDocument(uri, null) }
+
+    val openSystemPicker = {
+        val launchers = listOf(openDocOpenable, openDocPlain, getContentOpenable, getContentPlain)
+        var launched = false
+        for (launcher in launchers) {
             try {
-                fallbackPicker.launch(Unit)
+                launcher.launch(Unit)
+                launched = true
+                break
             } catch (_: ActivityNotFoundException) {
-                homeError = "На часах не найден файловый менеджер"
+                continue
+            } catch (_: SecurityException) {
+                continue
             }
+        }
+        if (!launched) {
+            // No compatible system file picker on the watch: fall back to built-in browser.
+            showLocalBrowser = true
+            homeError = null
         }
     }
 
-    BackHandler(enabled = activeUri != null) {
-        activeUri = null
+    BackHandler(enabled = activeUri != null || showLocalBrowser) {
+        if (activeUri != null) {
+            activeUri = null
+        } else {
+            showLocalBrowser = false
+        }
     }
 
-    if (activeUri == null) {
-        HomeScreen(
-            recentName = recentName,
-            error = homeError,
-            onOpen = openPicker,
-            onContinue = {
-                val uri = recentUri
-                if (uri.isNullOrBlank()) {
-                    homeError = "Сначала выберите PDF или DOCX"
-                } else {
-                    activeUri = uri
-                    activeName = recentName ?: "Документ"
+    when {
+        activeUri != null -> {
+            ReaderScreen(
+                uriString = activeUri!!,
+                documentName = activeName,
+                onClose = { activeUri = null }
+            )
+        }
+        showLocalBrowser -> {
+            LocalFileBrowserScreen(
+                onSelect = { uri, name -> openDocument(uri, name) },
+                onBack = { showLocalBrowser = false }
+            )
+        }
+        else -> {
+            HomeScreen(
+                recentName = recentName,
+                error = homeError,
+                onBrowseLocal = {
                     homeError = null
+                    showLocalBrowser = true
+                },
+                onOpenSystem = openSystemPicker,
+                onContinue = {
+                    val uri = recentUri
+                    if (uri.isNullOrBlank()) {
+                        homeError = "Сначала выберите PDF или DOCX"
+                    } else {
+                        activeUri = uri
+                        activeName = recentName ?: "Документ"
+                        homeError = null
+                    }
                 }
-            }
-        )
-    } else {
-        ReaderScreen(
-            uriString = activeUri!!,
-            documentName = activeName,
-            onClose = { activeUri = null }
-        )
+            )
+        }
     }
 }
 
@@ -255,39 +300,64 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
 private fun HomeScreen(
     recentName: String?,
     error: String?,
-    onOpen: () -> Unit,
+    onBrowseLocal: () -> Unit,
+    onOpenSystem: () -> Unit,
     onContinue: () -> Unit
 ) {
+    val scrollState = rememberScrollState()
+    val focusRequester = remember { FocusRequester() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .requestFocusOnHierarchyActive()
+            .rotaryScrollable(
+                behavior = RotaryScrollableDefaults.behavior(scrollState),
+                focusRequester = focusRequester
+            )
+            .verticalScroll(scrollState)
+            .padding(horizontal = 18.dp, vertical = 22.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Text(
             text = "Читалка",
-            fontSize = 23.sp,
+            fontSize = 21.sp,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(5.dp))
+        Spacer(Modifier.height(3.dp))
         Text(
             text = "PDF · DOCX",
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(14.dp))
-        Button(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
-            Text("Открыть файл", fontSize = 14.sp)
+        Spacer(Modifier.height(10.dp))
+
+        Button(onClick = onBrowseLocal, modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Файлы на часах",
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Button(onClick = onOpenSystem, modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Открыть файл",
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
         if (!recentName.isNullOrBlank()) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) {
                 Text(
                     text = "Продолжить",
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -303,15 +373,15 @@ private fun HomeScreen(
         }
 
         if (!error.isNullOrBlank()) {
-            Spacer(Modifier.height(8.dp))
-            Text(error, fontSize = 11.sp, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(6.dp))
+            Text(error, fontSize = 10.sp, textAlign = TextAlign.Center)
         }
     }
 }
 
 private sealed class LoadedDocument {
     data class Pdf(val pageCount: Int) : LoadedDocument()
-    data class Docx(val paragraphs: List<String>) : LoadedDocument()
+    data class Docx(val session: DocxSession) : LoadedDocument()
 }
 
 @Composable
@@ -325,14 +395,24 @@ private fun ReaderScreen(
     var loading by remember(uriString) { mutableStateOf(true) }
     var loadError by remember(uriString) { mutableStateOf<String?>(null) }
 
+    DisposableEffect(loadedDocument) {
+        val current = loadedDocument
+        onDispose {
+            if (current is LoadedDocument.Docx) {
+                current.session.close()
+            }
+        }
+    }
+
     LaunchedEffect(uriString) {
         loading = true
         loadError = null
         loadedDocument = null
         try {
-            loadedDocument = withContext(Dispatchers.IO) {
+            val loaded = withContext(Dispatchers.IO) {
                 DocumentLoader.load(context, Uri.parse(uriString), documentName)
             }
+            loadedDocument = loaded
         } catch (exception: CancellationException) {
             throw exception
         } catch (_: OutOfMemoryError) {
@@ -347,25 +427,27 @@ private fun ReaderScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(top = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 text = "‹",
-                fontSize = 25.sp,
+                fontSize = 24.sp,
                 modifier = Modifier
-                    .size(38.dp)
+                    .size(34.dp)
                     .clickable(onClick = onClose),
                 textAlign = TextAlign.Center
             )
             Text(
                 text = documentName,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -385,13 +467,16 @@ private fun ReaderScreen(
 
             loadError != null -> {
                 Column(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
                     Text(
                         text = loadError ?: "Ошибка",
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         textAlign = TextAlign.Center
                     )
                     Spacer(Modifier.height(10.dp))
@@ -403,13 +488,16 @@ private fun ReaderScreen(
                 PdfReaderContent(
                     uriString = uriString,
                     pageCount = (loadedDocument as LoadedDocument.Pdf).pageCount,
-                    modifier = Modifier.weight(1f).fillMaxWidth()
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp)
                 )
             }
 
             loadedDocument is LoadedDocument.Docx -> {
                 DocxReaderContent(
-                    (loadedDocument as LoadedDocument.Docx).paragraphs,
+                    session = (loadedDocument as LoadedDocument.Docx).session,
                     modifier = Modifier.weight(1f).fillMaxWidth()
                 )
             }
@@ -425,6 +513,9 @@ private fun PdfReaderContent(uriString: String, pageCount: Int, modifier: Modifi
     var renderError by remember(uriString) { mutableStateOf<String?>(null) }
     var rendering by remember(uriString) { mutableStateOf(false) }
 
+    val scrollState = rememberScrollState()
+    val focusRequester = remember { FocusRequester() }
+
     LaunchedEffect(uriString, pageIndex) {
         rendering = true
         renderError = null
@@ -434,6 +525,8 @@ private fun PdfReaderContent(uriString: String, pageCount: Int, modifier: Modifi
                 PdfDocumentReader.renderPage(context, Uri.parse(uriString), pageIndex)
             }
             pageBitmap = bitmap.asImageBitmap()
+        } catch (exception: CancellationException) {
+            throw exception
         } catch (exception: Exception) {
             renderError = exception.message ?: "Не удалось отобразить страницу"
         } finally {
@@ -453,8 +546,13 @@ private fun PdfReaderContent(uriString: String, pageCount: Int, modifier: Modifi
             Button(
                 onClick = { if (pageIndex > 0) pageIndex-- },
                 enabled = pageIndex > 0,
-                modifier = Modifier.size(42.dp)
-            ) { Text("‹", fontSize = 18.sp) }
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(38.dp)
+            ) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("‹", fontSize = 18.sp)
+                }
+            }
 
             Text(
                 text = "${pageIndex + 1} / $pageCount",
@@ -465,15 +563,25 @@ private fun PdfReaderContent(uriString: String, pageCount: Int, modifier: Modifi
             Button(
                 onClick = { if (pageIndex < pageCount - 1) pageIndex++ },
                 enabled = pageIndex < pageCount - 1,
-                modifier = Modifier.size(42.dp)
-            ) { Text("›", fontSize = 18.sp) }
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(38.dp)
+            ) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("›", fontSize = 18.sp)
+                }
+            }
         }
 
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .requestFocusOnHierarchyActive()
+                .rotaryScrollable(
+                    behavior = RotaryScrollableDefaults.behavior(scrollState),
+                    focusRequester = focusRequester
+                )
+                .verticalScroll(scrollState),
             contentAlignment = Alignment.TopCenter
         ) {
             when {
@@ -499,54 +607,281 @@ private fun PdfReaderContent(uriString: String, pageCount: Int, modifier: Modifi
     }
 }
 
+private sealed class DocxFlowEntry {
+    data class Paragraph(val block: DocxBlock.Paragraph) : DocxFlowEntry()
+    data class Table(val block: DocxBlock.Table) : DocxFlowEntry()
+    data object PageBreak : DocxFlowEntry()
+    data class PlainText(val text: String) : DocxFlowEntry()
+}
+
 @Composable
-private fun DocxReaderContent(paragraphs: List<String>, modifier: Modifier = Modifier) {
-    var fontSize by rememberSaveable { mutableFloatStateOf(15f) }
+private fun DocxReaderContent(session: DocxSession, modifier: Modifier = Modifier) {
+    var fontSizeSp by rememberSaveable { mutableFloatStateOf(13f) }
+    val density = LocalDensity.current
+    val listState = rememberLazyListState()
+    val focusRequester = remember { FocusRequester() }
+
+    val entries = remember(session) {
+        val list = mutableListOf<DocxFlowEntry>()
+        val sections = session.document.sections
+        for (sIdx in sections.indices) {
+            if (sIdx > 0 && sections[sIdx].props.sectionType != SectionBreakType.CONTINUOUS) {
+                list += DocxFlowEntry.PageBreak
+            }
+            for (block in sections[sIdx].blocks) {
+                when (block) {
+                    is DocxBlock.Paragraph -> {
+                        if (block.pageBreakBefore && list.isNotEmpty()) {
+                            list += DocxFlowEntry.PageBreak
+                        }
+                        if (block.items.isNotEmpty() || !block.props.listPrefix.isNullOrEmpty()) {
+                            list += DocxFlowEntry.Paragraph(block)
+                        }
+                    }
+                    is DocxBlock.Table -> {
+                        if (block.rows.isNotEmpty()) list += DocxFlowEntry.Table(block)
+                    }
+                    DocxBlock.PageBreak -> list += DocxFlowEntry.PageBreak
+                }
+            }
+        }
+        if (list.isEmpty()) {
+            for (p in session.fallbackParagraphs) {
+                list += DocxFlowEntry.PlainText(p)
+            }
+        }
+        list
+    }
 
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Button(
-                onClick = { fontSize = (fontSize - 1f).coerceAtLeast(11f) },
-                enabled = fontSize > 11f,
+                onClick = { fontSizeSp = (fontSizeSp - 1f).coerceAtLeast(5f) },
+                enabled = fontSizeSp > 5f,
                 contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(42.dp)
+                modifier = Modifier.size(36.dp)
             ) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("A−", fontSize = 12.sp)
+                    Text("A−", fontSize = 11.sp)
                 }
             }
-            Text("Размер ${fontSize.toInt()}", fontSize = 11.sp)
+            Text("Размер ${fontSizeSp.toInt()}", fontSize = 11.sp)
             Button(
-                onClick = { fontSize = (fontSize + 1f).coerceAtMost(21f) },
-                enabled = fontSize < 21f,
+                onClick = { fontSizeSp = (fontSizeSp + 1f).coerceAtMost(24f) },
+                enabled = fontSizeSp < 24f,
                 contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(42.dp)
+                modifier = Modifier.size(36.dp)
             ) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("A+", fontSize = 12.sp)
+                    Text("A+", fontSize = 11.sp)
                 }
             }
         }
 
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp)
+        // One big continuous white page (like Word 2021) scrolled smoothly with the watch bezel.
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(Color.White)
         ) {
-            itemsIndexed(paragraphs) { _, paragraph ->
-                Text(
-                    text = paragraph,
-                    fontSize = fontSize.sp,
-                    lineHeight = (fontSize * 1.35f).sp,
-                    modifier = Modifier.fillMaxWidth()
-                )
+            val horizontalPadDp = 10.dp
+            val contentWidthPx = with(density) {
+                (maxWidth - horizontalPadDp * 2).toPx().coerceAtLeast(60f)
+            }
+            val userFontPx = with(density) { fontSizeSp.sp.toPx() }
+            val densityVal = density.density
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .requestFocusOnHierarchyActive()
+                    .rotaryScrollable(
+                        behavior = RotaryScrollableDefaults.behavior(listState),
+                        focusRequester = focusRequester
+                    ),
+                contentPadding = PaddingValues(
+                    start = horizontalPadDp,
+                    end = horizontalPadDp,
+                    top = 12.dp,
+                    bottom = 38.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                itemsIndexed(entries) { _, entry ->
+                    when (entry) {
+                        is DocxFlowEntry.Paragraph -> {
+                            DocxParagraphCanvas(
+                                paragraph = entry.block,
+                                session = session,
+                                maxWidthPx = contentWidthPx,
+                                userFontSizePx = userFontPx,
+                                density = densityVal
+                            )
+                        }
+                        is DocxFlowEntry.Table -> {
+                            DocxTableView(
+                                table = entry.block,
+                                session = session,
+                                maxWidthPx = contentWidthPx,
+                                userFontSizePx = userFontPx,
+                                density = densityVal
+                            )
+                        }
+                        DocxFlowEntry.PageBreak -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp)
+                                    .height(1.dp)
+                                    .background(Color(0xFFD0D7DE))
+                            )
+                        }
+                        is DocxFlowEntry.PlainText -> {
+                            Text(
+                                text = entry.text,
+                                color = Color.Black,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = (fontSizeSp * 1.3f).sp,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DocxParagraphCanvas(
+    paragraph: DocxBlock.Paragraph,
+    session: DocxSession,
+    maxWidthPx: Float,
+    userFontSizePx: Float,
+    density: Float
+) {
+    val layout = remember(paragraph, maxWidthPx, userFontSizePx, session.baseFontSizePt) {
+        ParagraphFlowLayout.layout(
+            paragraph = paragraph,
+            maxWidthPx = maxWidthPx,
+            userFontSizePx = userFontSizePx,
+            baseFontSizePt = session.baseFontSizePt,
+            density = density
+        )
+    }
+
+    if (layout.heightPx <= 0.5f) return
+
+    val heightDp = with(LocalDensity.current) { layout.heightPx.toDp() }
+    val spaceBeforeDp = with(LocalDensity.current) {
+        (paragraph.props.spaceBeforePt * 0.6f).coerceIn(0f, 10f).dp
+    }
+    val spaceAfterDp = with(LocalDensity.current) {
+        (paragraph.props.spaceAfterPt * 0.6f).coerceIn(0f, 10f).dp
+    }
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = spaceBeforeDp, bottom = spaceAfterDp)
+            .height(heightDp)
+    ) {
+        drawIntoCanvas { canvas ->
+            layout.draw(canvas.nativeCanvas, size.width, session)
+        }
+    }
+}
+
+@Composable
+private fun DocxTableView(
+    table: DocxBlock.Table,
+    session: DocxSession,
+    maxWidthPx: Float,
+    userFontSizePx: Float,
+    density: Float
+) {
+    val colCount = remember(table) {
+        max(
+            table.gridColWidthsPt.size,
+            table.rows.maxOfOrNull { row -> row.cells.sumOf { it.gridSpan } } ?: 1
+        ).coerceAtLeast(1)
+    }
+    val colWeights = remember(table, colCount) {
+        if (table.gridColWidthsPt.size == colCount && table.gridColWidthsPt.all { it > 0f }) {
+            table.gridColWidthsPt
+        } else {
+            List(colCount) { 1f }
+        }
+    }
+    val totalWeight = colWeights.sum().coerceAtLeast(1f)
+    val cellBorderColor = Color(
+        table.borderInsideH?.color ?: table.borderTop?.color ?: 0xFFB0B7C3.toInt()
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .border(0.75.dp, cellBorderColor)
+    ) {
+        for (row in table.rows) {
+            Row(modifier = Modifier.fillMaxWidth()) {
+                var colCursor = 0
+                for (cell in row.cells) {
+                    val span = cell.gridSpan.coerceAtLeast(1)
+                    val spanWeight = (colCursor until minOf(colCursor + span, colCount))
+                        .sumOf { colWeights[it].toDouble() }
+                        .toFloat()
+                        .coerceAtLeast(0.5f)
+                    colCursor += span
+
+                    val cellWidthPx = (maxWidthPx * (spanWeight / totalWeight) - 8f * density)
+                        .coerceAtLeast(24f)
+                    val bgColor = cell.shadingColor?.let { Color(it) } ?: Color.Transparent
+
+                    Column(
+                        modifier = Modifier
+                            .weight(spanWeight)
+                            .background(bgColor)
+                            .border(0.5.dp, cellBorderColor)
+                            .padding(horizontal = 3.dp, vertical = 2.dp)
+                    ) {
+                        for (block in cell.blocks) {
+                            when (block) {
+                                is DocxBlock.Paragraph -> {
+                                    DocxParagraphCanvas(
+                                        paragraph = block,
+                                        session = session,
+                                        maxWidthPx = cellWidthPx,
+                                        userFontSizePx = (userFontSizePx * 0.92f).coerceAtLeast(5f),
+                                        density = density
+                                    )
+                                }
+                                is DocxBlock.Table -> {
+                                    DocxTableView(
+                                        table = block,
+                                        session = session,
+                                        maxWidthPx = cellWidthPx,
+                                        userFontSizePx = (userFontSizePx * 0.90f).coerceAtLeast(5f),
+                                        density = density
+                                    )
+                                }
+                                DocxBlock.PageBreak -> Unit
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -556,9 +891,13 @@ private object DocumentLoader {
     private const val HEADER_SNIFF_BYTES = 1024
 
     fun load(context: Context, uri: Uri, displayName: String): LoadedDocument {
-        val mimeType = try {
-            context.contentResolver.getType(uri)
-        } catch (_: SecurityException) {
+        val mimeType = if (uri.scheme.equals("content", ignoreCase = true)) {
+            try {
+                context.contentResolver.getType(uri)
+            } catch (_: SecurityException) {
+                null
+            }
+        } else {
             null
         }
         val isPdfHint = DocumentFormatDetector.isPdfHint(mimeType, displayName, uri.path)
@@ -576,7 +915,7 @@ private object DocumentLoader {
                     "Формат RTF не поддерживается. Сохраните файл как PDF или DOCX."
                 )
                 DocumentKind.ZIP_ARCHIVE -> LoadedDocument.Docx(
-                    DocxDocumentReader.read(
+                    DocxDocumentReader.openSession(
                         cacheDir = context.cacheDir,
                         header = header,
                         remainingStream = stream,
@@ -605,12 +944,17 @@ private object DocumentLoader {
         return if (total == buffer.size) buffer else buffer.copyOf(total)
     }
 
-    fun openReadableStream(context: Context, uri: Uri) = try {
-        context.contentResolver.openInputStream(uri)
-            ?: throw IOException("Не удалось прочитать файл")
+    fun openReadableStream(context: Context, uri: Uri): InputStream = try {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val path = uri.path ?: throw IOException("Неверный путь к файлу")
+            FileInputStream(File(path))
+        } else {
+            context.contentResolver.openInputStream(uri)
+                ?: throw IOException("Не удалось прочитать файл")
+        }
     } catch (error: SecurityException) {
         throw IOException(
-            "Нет доступа к файлу. Выберите его снова через «Открыть файл».",
+            "Нет доступа к файлу. Выберите его снова через «Файлы на часах» или «Открыть файл».",
             error
         )
     } catch (error: FileNotFoundException) {
@@ -670,29 +1014,102 @@ private object PdfDocumentReader {
     }
 
     private fun openDescriptor(context: Context, uri: Uri): ParcelFileDescriptor {
-        return context.contentResolver.openFileDescriptor(uri, "r")
-            ?: throw IOException("Не удалось прочитать файл")
+        return try {
+            if (uri.scheme.equals("file", ignoreCase = true)) {
+                val path = uri.path ?: throw IOException("Неверный путь к файлу")
+                ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+            } else {
+                context.contentResolver.openFileDescriptor(uri, "r")
+                    ?: throw IOException("Не удалось прочитать файл")
+            }
+        } catch (error: SecurityException) {
+            throw IOException(
+                "Нет доступа к файлу. Выберите его снова через «Файлы на часах».",
+                error
+            )
+        } catch (error: FileNotFoundException) {
+            throw IOException("Файл не найден или был удалён", error)
+        }
     }
 }
 
 private object DocxDocumentReader {
-    fun read(
+    fun openSession(
         cacheDir: File,
         header: ByteArray,
         remainingStream: InputStream,
         looksLikeDocx: Boolean
-    ): List<String> {
+    ): DocxSession {
+        cleanupStaleTempFiles(cacheDir)
         val tempFile = File.createTempFile("docx-", ".tmp", cacheDir)
         try {
             copyToFileWithLimit(header, remainingStream, tempFile, DocxParser.MAX_ARCHIVE_BYTES)
-            return DocxParser.readFromFile(
+
+            // Parse rich Word 2021 document (images, OMML math, tables, styling).
+            val richDoc = try {
+                DocxRichParser.parse(tempFile) { Xml.newPullParser() }
+            } catch (formatError: DocxFormatException) {
+                throw formatError
+            } catch (_: Exception) {
+                null
+            }
+
+            if (richDoc != null && hasVisibleRichContent(richDoc)) {
+                val basePt = DocxSession.computeBaseFontSizePt(richDoc)
+                return DocxSession(
+                    tempFile = tempFile,
+                    document = richDoc,
+                    baseFontSizePt = basePt,
+                    fallbackParagraphs = emptyList()
+                )
+            }
+
+            // Fall back to plain-text parser if rich structure was empty or non-standard.
+            val fallback = DocxParser.readFromFile(
                 file = tempFile,
                 looksLikeDocx = looksLikeDocx,
                 parserFactory = { Xml.newPullParser() }
             )
-        } finally {
+            return DocxSession(
+                tempFile = tempFile,
+                document = richDoc ?: DocxDocument(emptyList(), emptySet()),
+                baseFontSizePt = 11f,
+                fallbackParagraphs = fallback
+            )
+        } catch (error: Throwable) {
             tempFile.delete()
+            throw error
         }
+    }
+
+    private fun hasVisibleRichContent(doc: DocxDocument): Boolean {
+        for (section in doc.sections) {
+            for (block in section.blocks) {
+                when (block) {
+                    is DocxBlock.Paragraph -> {
+                        if (block.items.any {
+                                when (it) {
+                                    is ParagraphItem.Text -> it.value.isNotBlank()
+                                    is ParagraphItem.Image -> true
+                                    is ParagraphItem.Math -> it.node != MathNode.Empty
+                                    else -> false
+                                }
+                            }
+                        ) return true
+                    }
+                    is DocxBlock.Table -> if (block.rows.isNotEmpty()) return true
+                    DocxBlock.PageBreak -> Unit
+                }
+            }
+        }
+        return false
+    }
+
+    private fun cleanupStaleTempFiles(cacheDir: File) {
+        val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+        cacheDir.listFiles { f ->
+            f.isFile && f.name.startsWith("docx-") && f.name.endsWith(".tmp") && f.lastModified() < cutoff
+        }?.forEach { it.delete() }
     }
 
     private fun copyToFileWithLimit(
@@ -723,6 +1140,9 @@ private object DocxDocumentReader {
 }
 
 private fun queryDisplayName(context: Context, uri: Uri): String? {
+    if (uri.scheme.equals("file", ignoreCase = true)) {
+        return uri.lastPathSegment?.takeIf { it.isNotBlank() }
+    }
     var cursor: Cursor? = null
     val fromProvider = try {
         cursor = context.contentResolver.query(
