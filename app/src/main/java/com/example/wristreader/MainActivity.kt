@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Xml
 import android.view.InputDevice
@@ -283,12 +284,36 @@ private fun WristReaderApp(
         contract = AnyFilePickerContract(Intent.ACTION_GET_CONTENT, addOpenableCategory = false)
     ) { uri -> if (uri != null) openDocument(uri, null) }
 
+    val systemPickerLauncherIndex = remember(context) {
+        val candidates = listOf(
+            Intent.ACTION_OPEN_DOCUMENT to true,
+            Intent.ACTION_OPEN_DOCUMENT to false,
+            Intent.ACTION_GET_CONTENT to true,
+            Intent.ACTION_GET_CONTENT to false
+        )
+        val pm = context.packageManager
+        candidates.indexOfFirst { (action, openable) ->
+            val probe = Intent(action).apply {
+                if (openable) addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            pm.queryIntentActivities(probe, 0).any {
+                val pkg = it.activityInfo.packageName.orEmpty().lowercase()
+                val cls = it.activityInfo.name.orEmpty().lowercase()
+                !cls.contains("resolveractivity") &&
+                    !cls.contains("unsupported") &&
+                    pkg != "android"
+            }
+        }
+    }
+
     val openSystemPicker = {
         val launchers = listOf(openDocOpenable, openDocPlain, getContentOpenable, getContentPlain)
+        val startIdx = if (systemPickerLauncherIndex >= 0) systemPickerLauncherIndex else 0
         var launched = false
-        for (launcher in launchers) {
+        for (idx in startIdx until launchers.size) {
             try {
-                launcher.launch(Unit)
+                launchers[idx].launch(Unit)
                 launched = true
                 break
             } catch (_: ActivityNotFoundException) {
@@ -298,9 +323,8 @@ private fun WristReaderApp(
             }
         }
         if (!launched) {
-            // No compatible system file picker on the watch: fall back to built-in browser.
+            homeError = "На этих часах нет системного выбора файлов"
             showLocalBrowser = true
-            homeError = null
         }
     }
 
@@ -324,6 +348,8 @@ private fun WristReaderApp(
         showLocalBrowser -> {
             LocalFileBrowserScreen(
                 onSelect = { uri, name -> openDocument(uri, name) },
+                onOpenSystemPicker = openSystemPicker,
+                hasSystemPicker = systemPickerLauncherIndex >= 0,
                 onBack = { showLocalBrowser = false }
             )
         }
@@ -343,11 +369,10 @@ private fun WristReaderApp(
             HomeScreen(
                 recentName = recentName,
                 error = homeError,
-                onBrowseLocal = {
+                onOpenFile = {
                     homeError = null
                     showLocalBrowser = true
                 },
-                onOpenSystem = openSystemPicker,
                 onOpenSettings = {
                     homeError = null
                     showSettings = true
@@ -450,8 +475,7 @@ private fun SettingsScreen(
 private fun HomeScreen(
     recentName: String?,
     error: String?,
-    onBrowseLocal: () -> Unit,
-    onOpenSystem: () -> Unit,
+    onOpenFile: () -> Unit,
     onOpenSettings: () -> Unit,
     onContinue: () -> Unit
 ) {
@@ -485,16 +509,7 @@ private fun HomeScreen(
         )
         Spacer(Modifier.height(10.dp))
 
-        Button(onClick = onBrowseLocal, modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = "Файлы на часах",
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        Button(onClick = onOpenSystem, modifier = Modifier.fillMaxWidth()) {
+        Button(onClick = onOpenFile, modifier = Modifier.fillMaxWidth()) {
             Text(
                 text = "Открыть файл",
                 fontSize = 13.sp,
@@ -996,6 +1011,9 @@ private fun FullscreenImageViewer(
     var scale by remember(image) { mutableFloatStateOf(1f) }
     var offset by remember(image) { mutableStateOf(Offset.Zero) }
     var showCloseButton by remember(image) { mutableStateOf(false) }
+    // Allow closing via counter-clockwise rotation once at 1x, with a short cooldown
+    // so inertia ticks from zooming down (3x -> 1x) do not immediately dismiss the image.
+    var reachedMinScaleAtMs by remember(image) { mutableStateOf(0L) }
 
     LaunchedEffect(image) {
         val decoded = withContext(Dispatchers.IO) {
@@ -1021,15 +1039,28 @@ private fun FullscreenImageViewer(
         // reliably regardless of Compose focus state on Wear OS watches.
         DisposableEffect(image, maxW, maxH) {
             onRegisterRotaryZoom { clockwiseDelta ->
+                if (clockwiseDelta < 0f && scale <= 1.01f) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - reachedMinScaleAtMs >= 250L) {
+                        onClose()
+                    }
+                    return@onRegisterRotaryZoom
+                }
+
                 val factor = 1.18f.pow(clockwiseDelta.coerceIn(-3f, 3f))
                 val nextScale = (scale * factor).coerceIn(1f, 6f)
-                scale = nextScale
-                offset = if (nextScale <= 1.01f) {
-                    Offset.Zero
+                if (nextScale <= 1.01f) {
+                    if (scale > 1.01f) {
+                        reachedMinScaleAtMs = SystemClock.elapsedRealtime()
+                    }
+                    scale = 1f
+                    offset = Offset.Zero
                 } else {
+                    reachedMinScaleAtMs = 0L
+                    scale = nextScale
                     val maxX = maxW * (nextScale - 1f) * 0.6f
                     val maxY = maxH * (nextScale - 1f) * 0.6f
-                    Offset(
+                    offset = Offset(
                         x = offset.x.coerceIn(-maxX, maxX),
                         y = offset.y.coerceIn(-maxY, maxY)
                     )
@@ -1048,17 +1079,23 @@ private fun FullscreenImageViewer(
                 }
                 .pointerInput(image) {
                     detectTransformGestures { _, pan, zoom, _ ->
+                        val prevScale = scale
                         val nextScale = (scale * zoom).coerceIn(1f, 6f)
-                        scale = nextScale
-                        offset = if (nextScale > 1.01f) {
+                        if (nextScale <= 1.01f) {
+                            if (prevScale > 1.01f) {
+                                reachedMinScaleAtMs = SystemClock.elapsedRealtime()
+                            }
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            reachedMinScaleAtMs = 0L
+                            scale = nextScale
                             val maxX = size.width * (nextScale - 1f) * 0.6f
                             val maxY = size.height * (nextScale - 1f) * 0.6f
-                            Offset(
+                            offset = Offset(
                                 x = (offset.x + pan.x).coerceIn(-maxX, maxX),
                                 y = (offset.y + pan.y).coerceIn(-maxY, maxY)
                             )
-                        } else {
-                            Offset.Zero
                         }
                     }
                 },

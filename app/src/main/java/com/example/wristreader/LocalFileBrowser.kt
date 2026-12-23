@@ -60,6 +60,8 @@ internal data class LocalDocEntry(
 @Composable
 internal fun LocalFileBrowserScreen(
     onSelect: (Uri, String) -> Unit,
+    onOpenSystemPicker: () -> Unit,
+    hasSystemPicker: Boolean,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -69,6 +71,7 @@ internal fun LocalFileBrowserScreen(
     var files by remember { mutableStateOf<List<LocalDocEntry>>(emptyList()) }
     var scanning by remember { mutableStateOf(true) }
     var statusError by remember { mutableStateOf<String?>(null) }
+    var settingsHint by remember { mutableStateOf<String?>(null) }
     var refreshKey by remember { mutableStateOf(0) }
 
     DisposableEffect(lifecycleOwner) {
@@ -156,12 +159,25 @@ internal fun LocalFileBrowserScreen(
                             onClick = {
                                 val opened = openAllFilesAccessSettings(context)
                                 if (!opened) {
-                                    statusError = "Не удалось открыть настройки разрешений"
+                                    settingsHint = "На часах нет меню выдачи доступа.\n" +
+                                        "Вариант 1: положите файлы в Android/data/${context.packageName}/files\n" +
+                                        "Вариант 2 (ADB):\n" +
+                                        "adb shell appops set --uid ${context.packageName} MANAGE_EXTERNAL_STORAGE allow"
+                                } else {
+                                    settingsHint = null
                                 }
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Дать доступ", fontSize = 12.sp)
+                        }
+                        if (!settingsHint.isNullOrBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = settingsHint.orEmpty(),
+                                fontSize = 9.sp,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                 }
@@ -198,7 +214,7 @@ internal fun LocalFileBrowserScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "Скопируйте PDF или DOCX в Download, Documents или папку приложения",
+                            text = "Скопируйте PDF/DOCX в Download, Documents или Android/data/${context.packageName}/files",
                             fontSize = 10.sp,
                             textAlign = TextAlign.Center
                         )
@@ -228,6 +244,23 @@ internal fun LocalFileBrowserScreen(
                     }
                 }
             }
+
+            if (hasSystemPicker) {
+                item {
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        onClick = onOpenSystemPicker,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Системный выбор",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -249,13 +282,12 @@ private fun openAllFilesAccessSettings(context: Context): Boolean {
             )
             add(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
         }
-        add(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.parse("package:${context.packageName}")
-            }
-        )
     }
+    val pm = context.packageManager
     for (intent in candidates) {
+        val resolved = pm.queryIntentActivities(intent, 0)
+            .any { !it.activityInfo.name.contains("ResolverActivity", ignoreCase = true) }
+        if (!resolved) continue
         try {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
