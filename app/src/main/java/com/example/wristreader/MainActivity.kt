@@ -24,6 +24,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,6 +43,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -53,12 +58,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -424,89 +435,63 @@ private fun ReaderScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(top = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text(
-                text = "‹",
-                fontSize = 24.sp,
+    when {
+        loading -> {
+            Column(
                 modifier = Modifier
-                    .size(34.dp)
-                    .clickable(onClick = onClose),
-                textAlign = TextAlign.Center
-            )
-            Text(
-                text = documentName,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text("Открываю документ…", fontSize = 12.sp, textAlign = TextAlign.Center)
+            }
+        }
+
+        loadError != null -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = loadError ?: "Ошибка",
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = onClose) { Text("Назад") }
+            }
+        }
+
+        loadedDocument is LoadedDocument.Pdf -> {
+            PdfReaderContent(
+                uriString = uriString,
+                pageCount = (loadedDocument as LoadedDocument.Pdf).pageCount,
+                onClose = onClose,
+                modifier = Modifier.fillMaxSize()
             )
         }
 
-        when {
-            loading -> {
-                Box(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("Открываю документ…", fontSize = 12.sp, textAlign = TextAlign.Center)
-                }
-            }
-
-            loadError != null -> {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = loadError ?: "Ошибка",
-                        fontSize = 11.sp,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Button(onClick = onClose) { Text("Назад") }
-                }
-            }
-
-            loadedDocument is LoadedDocument.Pdf -> {
-                PdfReaderContent(
-                    uriString = uriString,
-                    pageCount = (loadedDocument as LoadedDocument.Pdf).pageCount,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 6.dp)
-                )
-            }
-
-            loadedDocument is LoadedDocument.Docx -> {
-                DocxReaderContent(
-                    session = (loadedDocument as LoadedDocument.Docx).session,
-                    modifier = Modifier.weight(1f).fillMaxWidth()
-                )
-            }
+        loadedDocument is LoadedDocument.Docx -> {
+            DocxReaderContent(
+                session = (loadedDocument as LoadedDocument.Docx).session,
+                onClose = onClose,
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }
 
 @Composable
-private fun PdfReaderContent(uriString: String, pageCount: Int, modifier: Modifier = Modifier) {
+private fun PdfReaderContent(
+    uriString: String,
+    pageCount: Int,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val context = LocalContext.current
     var pageIndex by remember(uriString) { mutableIntStateOf(0) }
     var pageBitmap by remember(uriString) { mutableStateOf<ImageBitmap?>(null) }
@@ -534,54 +519,17 @@ private fun PdfReaderContent(uriString: String, pageCount: Int, modifier: Modifi
         }
     }
 
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Button(
-                onClick = { if (pageIndex > 0) pageIndex-- },
-                enabled = pageIndex > 0,
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(38.dp)
-            ) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("‹", fontSize = 18.sp)
-                }
-            }
-
-            Text(
-                text = "${pageIndex + 1} / $pageCount",
-                fontSize = 12.sp,
-                textAlign = TextAlign.Center
-            )
-
-            Button(
-                onClick = { if (pageIndex < pageCount - 1) pageIndex++ },
-                enabled = pageIndex < pageCount - 1,
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(38.dp)
-            ) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("›", fontSize = 18.sp)
-                }
-            }
-        }
-
+    Box(modifier = modifier.background(Color.White)) {
         Box(
             modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
+                .fillMaxSize()
                 .requestFocusOnHierarchyActive()
                 .rotaryScrollable(
                     behavior = RotaryScrollableDefaults.behavior(scrollState),
                     focusRequester = focusRequester
                 )
-                .verticalScroll(scrollState),
+                .verticalScroll(scrollState)
+                .padding(top = 34.dp, bottom = 28.dp),
             contentAlignment = Alignment.TopCenter
         ) {
             when {
@@ -593,16 +541,64 @@ private fun PdfReaderContent(uriString: String, pageCount: Int, modifier: Modifi
                 )
                 rendering -> Text(
                     "Загружаю страницу…",
+                    color = Color.DarkGray,
                     fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 18.dp)
+                    modifier = Modifier.padding(top = 24.dp)
                 )
                 renderError != null -> Text(
                     renderError ?: "Ошибка страницы",
+                    color = Color.Black,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(12.dp)
+                    modifier = Modifier.padding(16.dp)
                 )
             }
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 5.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0x66000000))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "‹",
+                color = Color.White,
+                fontSize = 18.sp,
+                modifier = Modifier
+                    .size(26.dp)
+                    .clickable(onClick = onClose),
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "‹",
+                color = if (pageIndex > 0) Color.White else Color.White.copy(alpha = 0.35f),
+                fontSize = 16.sp,
+                modifier = Modifier
+                    .size(26.dp)
+                    .clickable(enabled = pageIndex > 0) { if (pageIndex > 0) pageIndex-- },
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "${pageIndex + 1}/$pageCount",
+                color = Color.White,
+                fontSize = 11.sp
+            )
+            Text(
+                text = "›",
+                color = if (pageIndex < pageCount - 1) Color.White else Color.White.copy(alpha = 0.35f),
+                fontSize = 16.sp,
+                modifier = Modifier
+                    .size(26.dp)
+                    .clickable(enabled = pageIndex < pageCount - 1) {
+                        if (pageIndex < pageCount - 1) pageIndex++
+                    },
+                textAlign = TextAlign.Center
+            )
         }
     }
 }
@@ -614,12 +610,31 @@ private sealed class DocxFlowEntry {
     data class PlainText(val text: String) : DocxFlowEntry()
 }
 
+private data class SelectedImage(
+    val entryPath: String,
+    val crop: CropRect?
+)
+
 @Composable
-private fun DocxReaderContent(session: DocxSession, modifier: Modifier = Modifier) {
+private fun DocxReaderContent(
+    session: DocxSession,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     var fontSizeSp by rememberSaveable { mutableFloatStateOf(13f) }
+    var selectedImage by remember(session) { mutableStateOf<SelectedImage?>(null) }
     val density = LocalDensity.current
     val listState = rememberLazyListState()
-    val focusRequester = remember { FocusRequester() }
+    val listFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(selectedImage) {
+        if (selectedImage == null) {
+            try {
+                listFocusRequester.requestFocus()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     val entries = remember(session) {
         val list = mutableListOf<DocxFlowEntry>()
@@ -653,47 +668,15 @@ private fun DocxReaderContent(session: DocxSession, modifier: Modifier = Modifie
         list
     }
 
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Button(
-                onClick = { fontSizeSp = (fontSizeSp - 1f).coerceAtLeast(5f) },
-                enabled = fontSizeSp > 5f,
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(36.dp)
-            ) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("A−", fontSize = 11.sp)
-                }
-            }
-            Text("Размер ${fontSizeSp.toInt()}", fontSize = 11.sp)
-            Button(
-                onClick = { fontSizeSp = (fontSizeSp + 1f).coerceAtMost(24f) },
-                enabled = fontSizeSp < 24f,
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(36.dp)
-            ) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("A+", fontSize = 11.sp)
-                }
-            }
+    val onImageClick: (ParagraphFlowLayout.PlacedElement.ImageItem) -> Unit = remember {
+        { img ->
+            selectedImage = SelectedImage(entryPath = img.entryPath, crop = img.crop)
         }
+    }
 
+    Box(modifier = modifier.background(Color.White)) {
         // One big continuous white page (like Word 2021) scrolled smoothly with the watch bezel.
-        BoxWithConstraints(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(Color.White)
-        ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val horizontalPadDp = 10.dp
             val contentWidthPx = with(density) {
                 (maxWidth - horizontalPadDp * 2).toPx().coerceAtLeast(60f)
@@ -705,20 +688,27 @@ private fun DocxReaderContent(session: DocxSession, modifier: Modifier = Modifie
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .requestFocusOnHierarchyActive()
-                    .rotaryScrollable(
-                        behavior = RotaryScrollableDefaults.behavior(listState),
-                        focusRequester = focusRequester
+                    .then(
+                        if (selectedImage == null) {
+                            Modifier
+                                .requestFocusOnHierarchyActive()
+                                .rotaryScrollable(
+                                    behavior = RotaryScrollableDefaults.behavior(listState),
+                                    focusRequester = listFocusRequester
+                                )
+                        } else {
+                            Modifier
+                        }
                     ),
                 contentPadding = PaddingValues(
                     start = horizontalPadDp,
                     end = horizontalPadDp,
-                    top = 12.dp,
+                    top = 36.dp,
                     bottom = 38.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                itemsIndexed(entries) { _, entry ->
+                itemsIndexed(entries, key = { index, _ -> index }) { _, entry ->
                     when (entry) {
                         is DocxFlowEntry.Paragraph -> {
                             DocxParagraphCanvas(
@@ -726,7 +716,8 @@ private fun DocxReaderContent(session: DocxSession, modifier: Modifier = Modifie
                                 session = session,
                                 maxWidthPx = contentWidthPx,
                                 userFontSizePx = userFontPx,
-                                density = densityVal
+                                density = densityVal,
+                                onImageClick = onImageClick
                             )
                         }
                         is DocxFlowEntry.Table -> {
@@ -735,7 +726,8 @@ private fun DocxReaderContent(session: DocxSession, modifier: Modifier = Modifie
                                 session = session,
                                 maxWidthPx = contentWidthPx,
                                 userFontSizePx = userFontPx,
-                                density = densityVal
+                                density = densityVal,
+                                onImageClick = onImageClick
                             )
                         }
                         DocxFlowEntry.PageBreak -> {
@@ -760,6 +752,213 @@ private fun DocxReaderContent(session: DocxSession, modifier: Modifier = Modifie
                 }
             }
         }
+
+        // Single compact translucent floating control pill instead of a tall black top curtain.
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 5.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0x55000000))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("‹", color = Color.White, fontSize = 18.sp)
+            }
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clickable(enabled = fontSizeSp > 5f) {
+                        fontSizeSp = (fontSizeSp - 1f).coerceAtLeast(5f)
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "A−",
+                    color = if (fontSizeSp > 5f) Color.White else Color.White.copy(alpha = 0.4f),
+                    fontSize = 11.sp
+                )
+            }
+            Text(
+                text = "${fontSizeSp.toInt()}",
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clickable(enabled = fontSizeSp < 24f) {
+                        fontSizeSp = (fontSizeSp + 1f).coerceAtMost(24f)
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "A+",
+                    color = if (fontSizeSp < 24f) Color.White else Color.White.copy(alpha = 0.4f),
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        val imageToShow = selectedImage
+        if (imageToShow != null) {
+            FullscreenImageViewer(
+                session = session,
+                image = imageToShow,
+                onClose = { selectedImage = null }
+            )
+        }
+    }
+}
+
+@Composable
+private fun FullscreenImageViewer(
+    session: DocxSession,
+    image: SelectedImage,
+    onClose: () -> Unit
+) {
+    BackHandler(enabled = true, onBack = onClose)
+
+    var bitmap by remember(image) { mutableStateOf<ImageBitmap?>(null) }
+    var failed by remember(image) { mutableStateOf(false) }
+    var scale by remember(image) { mutableFloatStateOf(1f) }
+    var offset by remember(image) { mutableStateOf(Offset.Zero) }
+    var showCloseButton by remember(image) { mutableStateOf(false) }
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(image) {
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Exception) {
+        }
+        val decoded = withContext(Dispatchers.IO) {
+            session.loadBitmap(image.entryPath, maxDimPx = 1280, crop = image.crop)
+        }
+        if (decoded != null) {
+            bitmap = decoded.asImageBitmap()
+        } else {
+            failed = true
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+        contentAlignment = Alignment.Center
+    ) {
+        val maxW = constraints.maxWidth.toFloat()
+        val maxH = constraints.maxHeight.toFloat()
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .focusRequester(focusRequester)
+                .focusable()
+                .onRotaryScrollEvent { event ->
+                    val delta = (event.verticalScrollPixels / 180f).coerceIn(-0.35f, 0.35f)
+                    val nextScale = (scale * (1f + delta)).coerceIn(1f, 6f)
+                    scale = nextScale
+                    offset = if (nextScale <= 1.01f) {
+                        Offset.Zero
+                    } else {
+                        val maxX = maxW * (nextScale - 1f) * 0.6f
+                        val maxY = maxH * (nextScale - 1f) * 0.6f
+                        Offset(
+                            x = offset.x.coerceIn(-maxX, maxX),
+                            y = offset.y.coerceIn(-maxY, maxY)
+                        )
+                    }
+                    true
+                }
+                .pointerInput(image) {
+                    detectTapGestures {
+                        showCloseButton = !showCloseButton
+                    }
+                }
+                .pointerInput(image) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        val nextScale = (scale * zoom).coerceIn(1f, 6f)
+                        scale = nextScale
+                        offset = if (nextScale > 1.01f) {
+                            val maxX = size.width * (nextScale - 1f) * 0.6f
+                            val maxY = size.height * (nextScale - 1f) * 0.6f
+                            Offset(
+                                x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                y = (offset.y + pan.y).coerceIn(-maxY, maxY)
+                            )
+                        } else {
+                            Offset.Zero
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                bitmap != null -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offset.x
+                                translationY = offset.y
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            bitmap = bitmap!!,
+                            contentDescription = "Изображение",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.White)
+                        )
+                    }
+                }
+                failed -> Text(
+                    text = "Не удалось открыть картинку",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(16.dp)
+                )
+                else -> Text(
+                    text = "Загрузка…",
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        if (showCloseButton) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 24.dp, end = 24.dp)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x887A7A7A))
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "×",
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
     }
 }
 
@@ -769,7 +968,8 @@ private fun DocxParagraphCanvas(
     session: DocxSession,
     maxWidthPx: Float,
     userFontSizePx: Float,
-    density: Float
+    density: Float,
+    onImageClick: (ParagraphFlowLayout.PlacedElement.ImageItem) -> Unit
 ) {
     val layout = remember(paragraph, maxWidthPx, userFontSizePx, session.baseFontSizePt) {
         ParagraphFlowLayout.layout(
@@ -779,6 +979,26 @@ private fun DocxParagraphCanvas(
             baseFontSizePt = session.baseFontSizePt,
             density = density
         )
+    }
+
+    var imageVersion by remember(layout) { mutableIntStateOf(0) }
+    if (layout.hasImages) {
+        LaunchedEffect(layout, session) {
+            val loadedAny = withContext(Dispatchers.IO) {
+                var changed = false
+                for (req in layout.imageRequests) {
+                    if (
+                        session.getCachedBitmap(req.entryPath, req.maxDimPx, req.crop) == null &&
+                        !session.isMissing(req.entryPath, req.maxDimPx, req.crop)
+                    ) {
+                        session.loadBitmap(req.entryPath, req.maxDimPx, req.crop)
+                        changed = true
+                    }
+                }
+                changed
+            }
+            if (loadedAny) imageVersion++
+        }
     }
 
     if (layout.heightPx <= 0.5f) return
@@ -796,9 +1016,24 @@ private fun DocxParagraphCanvas(
             .fillMaxWidth()
             .padding(top = spaceBeforeDp, bottom = spaceAfterDp)
             .height(heightDp)
+            .then(
+                if (layout.hasImages) {
+                    Modifier.pointerInput(layout) {
+                        detectTapGestures { tapOffset ->
+                            layout.findImageAt(tapOffset.x, tapOffset.y)?.let(onImageClick)
+                        }
+                    }
+                } else {
+                    Modifier
+                }
+            )
     ) {
-        drawIntoCanvas { canvas ->
-            layout.draw(canvas.nativeCanvas, size.width, session)
+        // Read imageVersion so Canvas redraws once async image decode finishes.
+        val version = imageVersion
+        if (version >= 0) {
+            drawIntoCanvas { canvas ->
+                layout.draw(canvas.nativeCanvas, size.width, session)
+            }
         }
     }
 }
@@ -809,7 +1044,8 @@ private fun DocxTableView(
     session: DocxSession,
     maxWidthPx: Float,
     userFontSizePx: Float,
-    density: Float
+    density: Float,
+    onImageClick: (ParagraphFlowLayout.PlacedElement.ImageItem) -> Unit
 ) {
     val colCount = remember(table) {
         max(
@@ -865,7 +1101,8 @@ private fun DocxTableView(
                                         session = session,
                                         maxWidthPx = cellWidthPx,
                                         userFontSizePx = (userFontSizePx * 0.92f).coerceAtLeast(5f),
-                                        density = density
+                                        density = density,
+                                        onImageClick = onImageClick
                                     )
                                 }
                                 is DocxBlock.Table -> {
@@ -874,7 +1111,8 @@ private fun DocxTableView(
                                         session = session,
                                         maxWidthPx = cellWidthPx,
                                         userFontSizePx = (userFontSizePx * 0.90f).coerceAtLeast(5f),
-                                        density = density
+                                        density = density,
+                                        onImageClick = onImageClick
                                     )
                                 }
                                 DocxBlock.PageBreak -> Unit

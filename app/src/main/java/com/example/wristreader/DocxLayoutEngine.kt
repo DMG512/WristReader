@@ -35,15 +35,15 @@ internal class DocxSession(
         null
     }
 
-    private val imageCache = object : LruCache<String, Bitmap>(6 * 1024 * 1024) {
+    private val imageCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
     private val missingEntries = mutableSetOf<String>()
 
-    fun getBitmap(entryPath: String, maxDimPx: Int, crop: CropRect?): Bitmap? {
-        val targetDim = maxDimPx.coerceIn(128, 1024)
-        val cacheKey = buildString {
+    private fun makeCacheKey(entryPath: String, maxDimPx: Int, crop: CropRect?): String {
+        val targetDim = maxDimPx.coerceIn(128, 1280)
+        return buildString {
             append(entryPath)
             append('@')
             append(targetDim)
@@ -55,7 +55,22 @@ internal class DocxSession(
                 append((crop.bottomFrac * 1000).roundToInt())
             }
         }
+    }
 
+    /** Memory-only lookup safe to call inside Canvas.onDraw (never performs disk/ZIP I/O). */
+    fun getCachedBitmap(entryPath: String, maxDimPx: Int, crop: CropRect?): Bitmap? {
+        return imageCache.get(makeCacheKey(entryPath, maxDimPx, crop))
+    }
+
+    fun isMissing(entryPath: String, maxDimPx: Int, crop: CropRect?): Boolean {
+        val key = makeCacheKey(entryPath, maxDimPx, crop)
+        return synchronized(zipLock) { key in missingEntries }
+    }
+
+    /** Decodes image off the UI thread and caches it in memory. */
+    fun loadBitmap(entryPath: String, maxDimPx: Int, crop: CropRect?): Bitmap? {
+        val targetDim = maxDimPx.coerceIn(128, 1280)
+        val cacheKey = makeCacheKey(entryPath, targetDim, crop)
         imageCache.get(cacheKey)?.let { return it }
 
         synchronized(zipLock) {
@@ -1261,9 +1276,16 @@ internal object OmMathLayout {
     private fun isCyrillic(s: String): Boolean = s.any { it in '\u0400'..'\u04FF' }
 }
 
+internal data class ImageRequestSpec(
+    val entryPath: String,
+    val maxDimPx: Int,
+    val crop: CropRect?
+)
+
 /**
  * Single-column flowing layout for one DOCX paragraph (text runs, inline/display OMML formulas,
- * and embedded images) rendered directly on an Android Canvas with zero extra Bitmap bloat.
+ * and embedded images) rendered directly on an Android Canvas with zero disk I/O and minimal
+ * allocations during draw to prevent watch flickering.
  */
 internal class ParagraphFlowLayout(
     val heightPx: Float,
@@ -1303,16 +1325,52 @@ internal class ParagraphFlowLayout(
             val height: Float,
             val entryPath: String,
             val crop: CropRect?
-        ) : PlacedElement(x, topY + height)
+        ) : PlacedElement(x, topY + height) {
+            val maxDimPx: Int = max(width, height).roundToInt().coerceIn(128, 768)
+            val dst = RectF(x, topY, x + width, topY + height)
+        }
+    }
+
+    val imageRequests: List<ImageRequestSpec> = elements
+        .filterIsInstance<PlacedElement.ImageItem>()
+        .map { ImageRequestSpec(it.entryPath, it.maxDimPx, it.crop) }
+
+    val hasImages: Boolean get() = imageRequests.isNotEmpty()
+
+    fun findImageAt(xPx: Float, yPx: Float): PlacedElement.ImageItem? {
+        for (i in elements.lastIndex downTo 0) {
+            val el = elements[i]
+            if (el is PlacedElement.ImageItem && el.dst.contains(xPx, yPx)) {
+                return el
+            }
+        }
+        return null
+    }
+
+    private val bgPaint = Paint().apply { style = Paint.Style.FILL }
+    private val hlPaint = Paint().apply { style = Paint.Style.FILL }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val srcRect = Rect()
+    private val placeholderFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(240, 242, 246)
+        style = Paint.Style.FILL
+    }
+    private val placeholderBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(180, 188, 198)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+    }
+    private val placeholderText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(100, 110, 120)
+        textSize = 16f
+        textAlign = Paint.Align.CENTER
     }
 
     fun draw(canvas: Canvas, widthPx: Float, session: DocxSession) {
         if (shadingColor != null) {
-            val bg = Paint().apply {
-                color = shadingColor
-                style = Paint.Style.FILL
-            }
-            canvas.drawRect(0f, 0f, widthPx, heightPx, bg)
+            bgPaint.color = shadingColor
+            canvas.drawRect(0f, 0f, widthPx, heightPx, bgPaint)
         }
         drawDecorations(canvas, widthPx)
 
@@ -1320,57 +1378,38 @@ internal class ParagraphFlowLayout(
             when (el) {
                 is PlacedElement.TextRun -> {
                     if (el.highlightColor != null) {
-                        val hl = Paint().apply {
-                            color = el.highlightColor
-                            style = Paint.Style.FILL
-                        }
-                        canvas.drawRect(el.x, el.baselineY - el.ascent, el.x + el.width, el.baselineY + el.descent, hl)
+                        hlPaint.color = el.highlightColor
+                        canvas.drawRect(el.x, el.baselineY - el.ascent, el.x + el.width, el.baselineY + el.descent, hlPaint)
                     }
                     canvas.drawText(el.text, el.x, el.baselineY, el.paint)
                     if (el.underline) {
-                        val uPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = el.paint.color
-                            strokeWidth = max(el.paint.textSize * 0.06f, 1f)
-                        }
+                        linePaint.color = el.paint.color
+                        linePaint.strokeWidth = max(el.paint.textSize * 0.06f, 1f)
                         val uy = el.baselineY + el.descent * 0.35f
-                        canvas.drawLine(el.x, uy, el.x + el.width, uy, uPaint)
+                        canvas.drawLine(el.x, uy, el.x + el.width, uy, linePaint)
                     }
                     if (el.strikethrough) {
-                        val sPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = el.paint.color
-                            strokeWidth = max(el.paint.textSize * 0.06f, 1f)
-                        }
+                        linePaint.color = el.paint.color
+                        linePaint.strokeWidth = max(el.paint.textSize * 0.06f, 1f)
                         val sy = el.baselineY - el.ascent * 0.35f
-                        canvas.drawLine(el.x, sy, el.x + el.width, sy, sPaint)
+                        canvas.drawLine(el.x, sy, el.x + el.width, sy, linePaint)
                     }
                 }
                 is PlacedElement.MathItem -> el.box.draw(canvas, el.x, el.baselineY)
                 is PlacedElement.ImageItem -> {
-                    val targetDim = max(el.width, el.height).roundToInt().coerceIn(128, 1024)
-                    val bitmap = session.getBitmap(el.entryPath, targetDim, el.crop)
-                    val dst = RectF(el.x, el.topY, el.x + el.width, el.topY + el.height)
-                    if (bitmap != null) {
-                        val src = Rect(0, 0, bitmap.width, bitmap.height)
-                        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                        canvas.drawBitmap(bitmap, src, dst, p)
+                    val bitmap = session.getCachedBitmap(el.entryPath, el.maxDimPx, el.crop)
+                    if (bitmap != null && !bitmap.isRecycled) {
+                        srcRect.set(0, 0, bitmap.width, bitmap.height)
+                        canvas.drawBitmap(bitmap, srcRect, el.dst, bitmapPaint)
                     } else {
-                        val ph = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = Color.rgb(235, 238, 242)
-                            style = Paint.Style.FILL
+                        canvas.drawRect(el.dst, placeholderFill)
+                        canvas.drawRect(el.dst, placeholderBorder)
+                        val label = if (session.isMissing(el.entryPath, el.maxDimPx, el.crop)) {
+                            "Изображение"
+                        } else {
+                            "…"
                         }
-                        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = Color.rgb(160, 170, 180)
-                            style = Paint.Style.STROKE
-                            strokeWidth = 1.5f
-                        }
-                        canvas.drawRect(dst, ph)
-                        canvas.drawRect(dst, border)
-                        val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            color = Color.rgb(90, 100, 110)
-                            textSize = 18f
-                            textAlign = Paint.Align.CENTER
-                        }
-                        canvas.drawText("Изображение", dst.centerX(), dst.centerY() + 6f, tp)
+                        canvas.drawText(label, el.dst.centerX(), el.dst.centerY() + 5f, placeholderText)
                     }
                 }
             }
@@ -1666,34 +1705,42 @@ internal class ParagraphFlowLayout(
             val totalHeight = (y + padY).coerceAtLeast(if (lines.isEmpty()) 0f else userFontSizePx * 0.6f)
             val bScale = density * 0.85f
             val pProps = paragraph.props
+            val topBorderPaint = pProps.borderTop?.let { b ->
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = b.color
+                    strokeWidth = max(b.widthPt * bScale, 1f)
+                }
+            }
+            val bottomBorderPaint = pProps.borderBottom?.let { b ->
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = b.color
+                    strokeWidth = max(b.widthPt * bScale, 1f)
+                }
+            }
+            val leftBorderPaint = pProps.borderLeft?.let { b ->
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = b.color
+                    strokeWidth = max(b.widthPt * bScale, 1f)
+                }
+            }
+            val rightBorderPaint = pProps.borderRight?.let { b ->
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = b.color
+                    strokeWidth = max(b.widthPt * bScale, 1f)
+                }
+            }
             val drawDecorations: (Canvas, Float) -> Unit = { canvas, widthPx ->
-                pProps.borderTop?.let { b ->
-                    val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = b.color
-                        strokeWidth = max(b.widthPt * bScale, 1f)
-                    }
+                topBorderPaint?.let { bp ->
                     canvas.drawLine(0f, bp.strokeWidth / 2f, widthPx, bp.strokeWidth / 2f, bp)
                 }
-                pProps.borderBottom?.let { b ->
-                    val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = b.color
-                        strokeWidth = max(b.widthPt * bScale, 1f)
-                    }
+                bottomBorderPaint?.let { bp ->
                     val by = totalHeight - bp.strokeWidth / 2f
                     canvas.drawLine(0f, by, widthPx, by, bp)
                 }
-                pProps.borderLeft?.let { b ->
-                    val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = b.color
-                        strokeWidth = max(b.widthPt * bScale, 1f)
-                    }
+                leftBorderPaint?.let { bp ->
                     canvas.drawLine(bp.strokeWidth / 2f, 0f, bp.strokeWidth / 2f, totalHeight, bp)
                 }
-                pProps.borderRight?.let { b ->
-                    val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = b.color
-                        strokeWidth = max(b.widthPt * bScale, 1f)
-                    }
+                rightBorderPaint?.let { bp ->
                     val rx = widthPx - bp.strokeWidth / 2f
                     canvas.drawLine(rx, 0f, rx, totalHeight, bp)
                 }
