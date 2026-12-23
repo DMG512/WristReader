@@ -14,6 +14,9 @@ import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Xml
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -24,7 +27,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -60,7 +62,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -69,7 +70,6 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -94,6 +94,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 private data class IncomingDocumentRequest(
@@ -104,16 +105,31 @@ private data class IncomingDocumentRequest(
 class MainActivity : ComponentActivity() {
     private var incomingRequest by mutableStateOf<IncomingDocumentRequest?>(null)
     private var nextRequestId = 1L
+    private var rotaryZoomHandler: ((Float) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        applyKeepScreenOn(prefs.getBoolean(PREF_KEEP_SCREEN_ON, true))
         if (savedInstanceState == null) {
             handleExternalIntent(intent)
         }
         setContent {
             MaterialTheme {
-                WristReaderApp(incomingRequest = incomingRequest)
+                WristReaderApp(
+                    incomingRequest = incomingRequest,
+                    onRegisterRotaryZoom = { handler -> rotaryZoomHandler = handler },
+                    onKeepScreenOnChanged = { enabled -> applyKeepScreenOn(enabled) }
+                )
             }
+        }
+    }
+
+    private fun applyKeepScreenOn(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -121,6 +137,23 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleExternalIntent(intent)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val handler = rotaryZoomHandler
+        if (
+            handler != null &&
+            ev.action == MotionEvent.ACTION_SCROLL &&
+            ev.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)
+        ) {
+            // In Android MotionEvent, clockwise bezel/crown rotation sends negative AXIS_SCROLL.
+            val clockwiseDelta = -ev.getAxisValue(MotionEvent.AXIS_SCROLL)
+            if (clockwiseDelta != 0f) {
+                handler(clockwiseDelta)
+            }
+            return true
+        }
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     private fun handleExternalIntent(intent: Intent?) {
@@ -151,6 +184,7 @@ class MainActivity : ComponentActivity() {
 private const val PREFS_NAME = "wrist_reader_prefs"
 private const val PREF_LAST_URI = "last_uri"
 private const val PREF_LAST_NAME = "last_name"
+private const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
 
 private class AnyFilePickerContract(
     private val action: String,
@@ -171,7 +205,11 @@ private class AnyFilePickerContract(
 }
 
 @Composable
-private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
+private fun WristReaderApp(
+    incomingRequest: IncomingDocumentRequest?,
+    onRegisterRotaryZoom: (((Float) -> Unit)?) -> Unit,
+    onKeepScreenOnChanged: (Boolean) -> Unit
+) {
     val context = LocalContext.current
     val preferences = remember(context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -180,6 +218,10 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
     var activeUri by rememberSaveable { mutableStateOf<String?>(null) }
     var activeName by rememberSaveable { mutableStateOf("") }
     var showLocalBrowser by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var keepScreenOn by rememberSaveable {
+        mutableStateOf(preferences.getBoolean(PREF_KEEP_SCREEN_ON, true))
+    }
     var homeError by rememberSaveable { mutableStateOf<String?>(null) }
     var recentUri by rememberSaveable { mutableStateOf(preferences.getString(PREF_LAST_URI, null)) }
     var recentName by rememberSaveable { mutableStateOf(preferences.getString(PREF_LAST_NAME, null)) }
@@ -213,6 +255,7 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
         activeUri = uri.toString()
         activeName = name
         showLocalBrowser = false
+        showSettings = false
         homeError = null
     }
 
@@ -261,11 +304,11 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
         }
     }
 
-    BackHandler(enabled = activeUri != null || showLocalBrowser) {
-        if (activeUri != null) {
-            activeUri = null
-        } else {
-            showLocalBrowser = false
+    BackHandler(enabled = activeUri != null || showLocalBrowser || showSettings) {
+        when {
+            activeUri != null -> activeUri = null
+            showLocalBrowser -> showLocalBrowser = false
+            else -> showSettings = false
         }
     }
 
@@ -274,13 +317,26 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
             ReaderScreen(
                 uriString = activeUri!!,
                 documentName = activeName,
-                onClose = { activeUri = null }
+                onClose = { activeUri = null },
+                onRegisterRotaryZoom = onRegisterRotaryZoom
             )
         }
         showLocalBrowser -> {
             LocalFileBrowserScreen(
                 onSelect = { uri, name -> openDocument(uri, name) },
                 onBack = { showLocalBrowser = false }
+            )
+        }
+        showSettings -> {
+            SettingsScreen(
+                keepScreenOn = keepScreenOn,
+                onToggleKeepScreenOn = {
+                    val next = !keepScreenOn
+                    keepScreenOn = next
+                    preferences.edit().putBoolean(PREF_KEEP_SCREEN_ON, next).apply()
+                    onKeepScreenOnChanged(next)
+                },
+                onBack = { showSettings = false }
             )
         }
         else -> {
@@ -292,6 +348,10 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
                     showLocalBrowser = true
                 },
                 onOpenSystem = openSystemPicker,
+                onOpenSettings = {
+                    homeError = null
+                    showSettings = true
+                },
                 onContinue = {
                     val uri = recentUri
                     if (uri.isNullOrBlank()) {
@@ -308,11 +368,91 @@ private fun WristReaderApp(incomingRequest: IncomingDocumentRequest?) {
 }
 
 @Composable
+private fun SettingsScreen(
+    keepScreenOn: Boolean,
+    onToggleKeepScreenOn: () -> Unit,
+    onBack: () -> Unit
+) {
+    val scrollState = rememberScrollState()
+    val focusRequester = remember { FocusRequester() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .requestFocusOnHierarchyActive()
+            .rotaryScrollable(
+                behavior = RotaryScrollableDefaults.behavior(scrollState),
+                focusRequester = focusRequester
+            )
+            .verticalScroll(scrollState)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("‹", fontSize = 24.sp)
+            }
+            Text(
+                text = "Настройки",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Button(
+            onClick = onToggleKeepScreenOn,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.Start
+            ) {
+                Text(
+                    text = if (keepScreenOn) "Яркость при отвороте: Вкл" else "Яркость при отвороте: Выкл",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2
+                )
+                Text(
+                    text = if (keepScreenOn) {
+                        "Не приглушать экран в читалке"
+                    } else {
+                        "Обычное поведение часов"
+                    },
+                    fontSize = 9.sp,
+                    color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f),
+                    maxLines = 2
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Постоянная яркость увеличивает расход батареи, пока приложение открыто.",
+            fontSize = 9.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 6.dp)
+        )
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
 private fun HomeScreen(
     recentName: String?,
     error: String?,
     onBrowseLocal: () -> Unit,
     onOpenSystem: () -> Unit,
+    onOpenSettings: () -> Unit,
     onContinue: () -> Unit
 ) {
     val scrollState = rememberScrollState()
@@ -387,6 +527,16 @@ private fun HomeScreen(
             Spacer(Modifier.height(6.dp))
             Text(error, fontSize = 10.sp, textAlign = TextAlign.Center)
         }
+
+        Spacer(Modifier.height(6.dp))
+        Button(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Настройки",
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -399,7 +549,8 @@ private sealed class LoadedDocument {
 private fun ReaderScreen(
     uriString: String,
     documentName: String,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onRegisterRotaryZoom: (((Float) -> Unit)?) -> Unit
 ) {
     val context = LocalContext.current
     var loadedDocument by remember(uriString) { mutableStateOf<LoadedDocument?>(null) }
@@ -479,6 +630,7 @@ private fun ReaderScreen(
             DocxReaderContent(
                 session = (loadedDocument as LoadedDocument.Docx).session,
                 onClose = onClose,
+                onRegisterRotaryZoom = onRegisterRotaryZoom,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -558,47 +710,53 @@ private fun PdfReaderContent(
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 5.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .padding(top = 4.dp)
+                .clip(RoundedCornerShape(19.dp))
                 .background(Color(0x66000000))
-                .padding(horizontal = 6.dp, vertical = 2.dp),
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(
-                text = "‹",
-                color = Color.White,
-                fontSize = 18.sp,
+            Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(width = 38.dp, height = 38.dp)
                     .clickable(onClick = onClose),
-                textAlign = TextAlign.Center
-            )
-            Text(
-                text = "‹",
-                color = if (pageIndex > 0) Color.White else Color.White.copy(alpha = 0.35f),
-                fontSize = 16.sp,
+                contentAlignment = Alignment.Center
+            ) {
+                Text("‹", color = Color.White, fontSize = 20.sp)
+            }
+            Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(width = 38.dp, height = 38.dp)
                     .clickable(enabled = pageIndex > 0) { if (pageIndex > 0) pageIndex-- },
-                textAlign = TextAlign.Center
-            )
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "‹",
+                    color = if (pageIndex > 0) Color.White else Color.White.copy(alpha = 0.35f),
+                    fontSize = 18.sp
+                )
+            }
             Text(
                 text = "${pageIndex + 1}/$pageCount",
                 color = Color.White,
-                fontSize = 11.sp
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 2.dp)
             )
-            Text(
-                text = "›",
-                color = if (pageIndex < pageCount - 1) Color.White else Color.White.copy(alpha = 0.35f),
-                fontSize = 16.sp,
+            Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(width = 38.dp, height = 38.dp)
                     .clickable(enabled = pageIndex < pageCount - 1) {
                         if (pageIndex < pageCount - 1) pageIndex++
                     },
-                textAlign = TextAlign.Center
-            )
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "›",
+                    color = if (pageIndex < pageCount - 1) Color.White else Color.White.copy(alpha = 0.35f),
+                    fontSize = 18.sp
+                )
+            }
         }
     }
 }
@@ -619,6 +777,7 @@ private data class SelectedImage(
 private fun DocxReaderContent(
     session: DocxSession,
     onClose: () -> Unit,
+    onRegisterRotaryZoom: (((Float) -> Unit)?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var fontSizeSp by rememberSaveable { mutableFloatStateOf(13f) }
@@ -703,7 +862,7 @@ private fun DocxReaderContent(
                 contentPadding = PaddingValues(
                     start = horizontalPadDp,
                     end = horizontalPadDp,
-                    top = 36.dp,
+                    top = 44.dp,
                     bottom = 38.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -753,28 +912,28 @@ private fun DocxReaderContent(
             }
         }
 
-        // Single compact translucent floating control pill instead of a tall black top curtain.
+        // Single compact translucent floating control pill with generous touch targets.
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 5.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .padding(top = 4.dp)
+                .clip(RoundedCornerShape(19.dp))
                 .background(Color(0x55000000))
-                .padding(horizontal = 6.dp, vertical = 2.dp),
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(width = 40.dp, height = 38.dp)
                     .clickable(onClick = onClose),
                 contentAlignment = Alignment.Center
             ) {
-                Text("‹", color = Color.White, fontSize = 18.sp)
+                Text("‹", color = Color.White, fontSize = 20.sp)
             }
             Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(width = 44.dp, height = 38.dp)
                     .clickable(enabled = fontSizeSp > 5f) {
                         fontSizeSp = (fontSizeSp - 1f).coerceAtLeast(5f)
                     },
@@ -783,18 +942,20 @@ private fun DocxReaderContent(
                 Text(
                     "A−",
                     color = if (fontSizeSp > 5f) Color.White else Color.White.copy(alpha = 0.4f),
-                    fontSize = 11.sp
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
             Text(
                 text = "${fontSizeSp.toInt()}",
                 color = Color.White,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(horizontal = 2.dp)
             )
             Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(width = 44.dp, height = 38.dp)
                     .clickable(enabled = fontSizeSp < 24f) {
                         fontSizeSp = (fontSizeSp + 1f).coerceAtMost(24f)
                     },
@@ -803,7 +964,8 @@ private fun DocxReaderContent(
                 Text(
                     "A+",
                     color = if (fontSizeSp < 24f) Color.White else Color.White.copy(alpha = 0.4f),
-                    fontSize = 11.sp
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
         }
@@ -813,7 +975,8 @@ private fun DocxReaderContent(
             FullscreenImageViewer(
                 session = session,
                 image = imageToShow,
-                onClose = { selectedImage = null }
+                onClose = { selectedImage = null },
+                onRegisterRotaryZoom = onRegisterRotaryZoom
             )
         }
     }
@@ -823,7 +986,8 @@ private fun DocxReaderContent(
 private fun FullscreenImageViewer(
     session: DocxSession,
     image: SelectedImage,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onRegisterRotaryZoom: (((Float) -> Unit)?) -> Unit
 ) {
     BackHandler(enabled = true, onBack = onClose)
 
@@ -832,13 +996,8 @@ private fun FullscreenImageViewer(
     var scale by remember(image) { mutableFloatStateOf(1f) }
     var offset by remember(image) { mutableStateOf(Offset.Zero) }
     var showCloseButton by remember(image) { mutableStateOf(false) }
-    val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(image) {
-        try {
-            focusRequester.requestFocus()
-        } catch (_: Exception) {
-        }
         val decoded = withContext(Dispatchers.IO) {
             session.loadBitmap(image.entryPath, maxDimPx = 1280, crop = image.crop)
         }
@@ -858,27 +1017,30 @@ private fun FullscreenImageViewer(
         val maxW = constraints.maxWidth.toFloat()
         val maxH = constraints.maxHeight.toFloat()
 
+        // Intercept rotary bezel events at Activity dispatch level so zoom works
+        // reliably regardless of Compose focus state on Wear OS watches.
+        DisposableEffect(image, maxW, maxH) {
+            onRegisterRotaryZoom { clockwiseDelta ->
+                val factor = 1.18f.pow(clockwiseDelta.coerceIn(-3f, 3f))
+                val nextScale = (scale * factor).coerceIn(1f, 6f)
+                scale = nextScale
+                offset = if (nextScale <= 1.01f) {
+                    Offset.Zero
+                } else {
+                    val maxX = maxW * (nextScale - 1f) * 0.6f
+                    val maxY = maxH * (nextScale - 1f) * 0.6f
+                    Offset(
+                        x = offset.x.coerceIn(-maxX, maxX),
+                        y = offset.y.coerceIn(-maxY, maxY)
+                    )
+                }
+            }
+            onDispose { onRegisterRotaryZoom(null) }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .focusRequester(focusRequester)
-                .focusable()
-                .onRotaryScrollEvent { event ->
-                    val delta = (event.verticalScrollPixels / 180f).coerceIn(-0.35f, 0.35f)
-                    val nextScale = (scale * (1f + delta)).coerceIn(1f, 6f)
-                    scale = nextScale
-                    offset = if (nextScale <= 1.01f) {
-                        Offset.Zero
-                    } else {
-                        val maxX = maxW * (nextScale - 1f) * 0.6f
-                        val maxY = maxH * (nextScale - 1f) * 0.6f
-                        Offset(
-                            x = offset.x.coerceIn(-maxX, maxX),
-                            y = offset.y.coerceIn(-maxY, maxY)
-                        )
-                    }
-                    true
-                }
                 .pointerInput(image) {
                     detectTapGestures {
                         showCloseButton = !showCloseButton
